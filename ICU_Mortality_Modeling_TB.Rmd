@@ -1,0 +1,213 @@
+---
+title: "ICU_Mortality_Modeling_TB.Rmd"
+author: "Tatyana Bowers"
+date: "2026-11-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### 1.1 Loading the Prepared Datasets
+```{r}
+# I am loading the prepared Set-A and Set-B datasets
+# so I can begin developing and evaluating the
+# ICU mortality prediction models.
+
+library(tidyverse)
+library(tidymodels)
+
+project_path <- path.expand(
+  "~/Desktop/BIOSTAT 707 Final Group Project"
+)
+
+set_a <- readr::read_csv(
+  file.path(project_path, "data", "set_a_prepared.csv"),
+  show_col_types = FALSE
+)
+
+set_b <- readr::read_csv(
+  file.path(project_path, "data", "set_b_prepared.csv"),
+  show_col_types = FALSE
+)
+
+# Check that both datasets loaded correctly
+dim(set_a)
+dim(set_b)
+```
+
+
+### 1.2 Reviewing Candidate Predictors
+```{r}
+# I am identifying the clinical predictors available
+# for model development without including ICU type,
+# patient ID, or the mortality outcome.
+
+predictor_names <- setdiff(
+  names(set_a),
+  c(
+    "RecordID",
+    "ICUType",
+    "In-hospital_death",
+    grep("^ICUType_", names(set_a), value = TRUE)
+  )
+)
+
+# Check the number of candidate predictors
+length(predictor_names)
+
+# Check the data types of the predictors
+table(sapply(set_a[predictor_names], class))
+```
+### 1.3 Checking Missingness in Candidate Predictors
+```{r}
+# I am checking how many clinical predictors have missing
+# values before deciding how to handle them in the model.
+
+missing_summary <- set_a |>
+  dplyr::select(dplyr::all_of(predictor_names)) |>
+  summarise(
+    dplyr::across(
+      dplyr::everything(),
+      ~ mean(is.na(.x)) * 100
+    )
+  ) |>
+  tidyr::pivot_longer(
+    cols = dplyr::everything(),
+    names_to = "Variable",
+    values_to = "Percent_Missing"
+  ) |>
+  dplyr::arrange(dplyr::desc(Percent_Missing))
+
+# Check how many predictors have missing values
+sum(missing_summary$Percent_Missing > 0)
+
+# Look at the 10 predictors with the most missing data
+head(missing_summary, 10)
+```
+
+### 1.4 Checking for Predictors with Limited Information
+```{r}
+# I am checking whether any predictors are completely
+# missing or have no variation in their observed values.
+
+predictor_check <- set_a |>
+  dplyr::select(dplyr::all_of(predictor_names)) |>
+  tidyr::pivot_longer(
+    cols = dplyr::everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  ) |>
+  dplyr::group_by(Variable) |>
+  dplyr::summarise(
+    Percent_Missing = mean(is.na(Value)) * 100,
+    Unique_Values = dplyr::n_distinct(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Count predictors with no observed values
+sum(predictor_check$Unique_Values == 0)
+
+# Count predictors with only one observed value
+sum(predictor_check$Unique_Values == 1)
+```
+
+```{r}
+# I am identifying the six predictors with only
+# one observed value so I can document them.
+
+predictor_check |>
+  dplyr::filter(Unique_Values == 1) |>
+  dplyr::select(Variable, Percent_Missing, Unique_Values)
+```
+
+After reviewing the 240 potential predictors in Set-A, I found that 231 contained at least some missing values. Some variables had particularly high amounts of missing data, including TroponinI (94.9% missing) and Cholesterol (92.4% missing). I also checked for variables with limited information and found that none were completely missing, but six had only one unique observed value: Age_count and five MechVent summary variables. These findings are important because predictors with substantial missingness or little variation may not contribute much to our prediction models. Before modeling, we will need to decide how to handle missing values and whether any predictors should be excluded. For now, I have not removed any variables, and any preprocessing decisions will be based on the training data to avoid data leakage into the held-out ICU groups.
+
+
+## 2. Setting Up Leave-One-ICU-Out Validation
+
+
+### 2.1 Creating the Training and Testing Groups
+Since our goal is to see how well a mortality prediction model works across different ICU types, I will set up four separate training and testing groups. Each time, three ICU types will be used for training and the remaining ICU type will be held out for testing. This will allow us to compare model performance across the four ICU types without using the held-out patients during model development.
+
+```{r}
+# I am creating four training and testing groups
+# by holding out one ICU type at a time.
+
+icu_names <- c(
+  "1" = "CCU",
+  "2" = "CSRU",
+  "3" = "MICU",
+  "4" = "SICU"
+)
+
+icu_splits <- lapply(1:4, function(icu) {
+
+  list(
+    held_out_icu = icu_names[as.character(icu)],
+
+    train = set_a |>
+      dplyr::filter(ICUType != icu),
+
+    test = set_a |>
+      dplyr::filter(ICUType == icu)
+  )
+})
+
+# Check the number of patients in each group
+icu_split_summary <- data.frame(
+  Held_Out_ICU = sapply(
+    icu_splits, function(x) x$held_out_icu
+  ),
+  Training_Patients = sapply(
+    icu_splits, function(x) nrow(x$train)
+  ),
+  Testing_Patients = sapply(
+    icu_splits, function(x) nrow(x$test)
+  )
+)
+
+icu_split_summary
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

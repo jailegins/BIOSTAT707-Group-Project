@@ -1,0 +1,659 @@
+---
+title: "BIOSTAT 707 Final Group Project - Data Preparation"
+author: "Tatyana Bowers"
+date: "2026-11-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+ 
+ ## 1. Data Preparation
+
+### 1.1 Locating the Original Patient Data
+
+```{r}
+# I am locating the original Set-A patient files
+# to begin preparing the data for our group project.
+
+raw_data_path <- file.path(
+  "~/Desktop/Statistical Methods BIOSTAT 707",
+  "predicting-mortality-of-icu-patients-the-physionet-computing-in-cardiology-challenge-2012-1.0-2.0",
+  "set-a"
+)
+
+# Check how many patient files are available
+patient_files <- list.files(
+  path = raw_data_path,
+  pattern = "\\.txt$",
+  full.names = TRUE
+)
+
+length(patient_files)
+```
+
+```{r}
+# I am combining all 4,000 Set-A patient files
+# into one dataset for the analysis.
+
+set_a_long <- patient_files |>
+  purrr::map_dfr(
+    ~ readr::read_csv(.x, show_col_types = FALSE) |>
+      mutate(
+        RecordID = tools::file_path_sans_ext(basename(.x))
+      )
+  ) |>
+  filter(Parameter != "RecordID") |>
+  select(RecordID, Time, Parameter, Value)
+
+# Check the number of patients in the combined dataset
+n_distinct(set_a_long$RecordID)
+```
+
+
+
+```{r}
+# I am checking one patient file to see how ICU type
+# and other patient information are recorded.
+
+first_patient <- readr::read_csv(
+  patient_files[1],
+  show_col_types = FALSE
+)
+
+# Display the information for the first patient
+print(first_patient, n = 50)
+```
+
+
+```{r}
+# I am identifying the ICU type for each patient
+# to see how the 4,000 patients are distributed across ICU groups.
+
+icu_summary <- purrr::map_dfr(patient_files, function(file) {
+  patient <- readr::read_csv(file, show_col_types = FALSE)
+
+  patient |>
+    dplyr::filter(Parameter %in% c("RecordID", "ICUType")) |>
+    dplyr::select(Parameter, Value) |>
+    tidyr::pivot_wider(
+      names_from = Parameter,
+      values_from = Value
+    )
+})
+
+# Count the number of patients in each ICU type
+icu_summary |>
+  dplyr::count(ICUType)
+```
+
+
+### 1.2 Preliminary Exploration of ICU Types (Set-A Only)
+
+
+Before preparing the full dataset, I wanted to look at how patients in Set-A are distributed across the four ICU types. This will help us understand the sample sizes for each group before building our models.
+```{r}
+# I am identifying the ICU type for each patient
+# to see how patients are distributed across the four ICU groups.
+
+icu_summary <- purrr::map_dfr(patient_files, function(file) {
+
+  patient <- readr::read_csv(
+    file,
+    show_col_types = FALSE
+  )
+
+  patient |>
+    dplyr::filter(Parameter %in% c("RecordID", "ICUType")) |>
+    dplyr::select(Parameter, Value) |>
+    tidyr::pivot_wider(
+      names_from = Parameter,
+      values_from = Value
+    )
+})
+
+# Count the number of patients in each ICU type
+icu_summary |>
+  dplyr::count(ICUType)
+```
+
+
+```{r}
+# I am creating a reference table to show what each ICU type represents.
+
+icu_reference <- tibble::tibble(
+  ICUType = 1:4,
+  ICU_Name = c(
+    "Coronary Care Unit (CCU)",
+    "Cardiac Surgery Recovery Unit (CSRU)",
+    "Medical Intensive Care Unit (MICU)",
+    "Surgical Intensive Care Unit (SICU)"
+  )
+)
+
+# Display the ICU type reference table
+knitr::kable(
+  icu_reference,
+  caption = "ICU Type Reference Table"
+)
+```
+
+
+### 1.3 Locating Mortality Outcome Data (Set-A Only)
+
+
+```{r}
+# I am checking whether the Set-A mortality outcome file
+# is available in the original downloaded data.
+
+data_folder <- dirname(raw_data_path)
+
+list.files(
+  path = data_folder,
+  pattern = "Outcomes",
+  recursive = TRUE,
+  full.names = TRUE
+)
+```
+
+
+
+```{r}
+# I am loading the Set-A outcome data to check
+# how mortality information is recorded.
+
+outcomes_a <- readr::read_csv(
+  file.path(data_folder, "Outcomes-a.txt"),
+  show_col_types = FALSE
+)
+
+# Check the size and variable names
+dim(outcomes_a)
+names(outcomes_a)
+
+# Look at the first few patients
+head(outcomes_a)
+```
+
+Now that I have confirmed the mortality outcome data are available, I will combine them with the ICU information using RecordID. This will allow me to examine mortality across the four ICU types.
+
+```{r}
+# I am combining each patient's ICU type with their
+# mortality outcome using RecordID.
+
+icu_mortality <- icu_summary |>
+  dplyr::left_join(
+    outcomes_a |>
+      dplyr::select(RecordID, `In-hospital_death`),
+    by = "RecordID"
+  )
+
+# Check that all 4,000 patients are included
+dim(icu_mortality)
+
+# Check whether any patients are missing mortality information
+sum(is.na(icu_mortality$`In-hospital_death`))
+```
+
+I wanted to examine mortality across the four ICU types to see whether some groups have higher mortality rates than others. This will help us understand differences between the patient populations before developing our prediction models.
+
+
+```{r}
+# I am summarizing the number of patients and deaths
+# within each ICU type.
+
+mortality_summary <- icu_mortality |>
+  dplyr::group_by(ICUType) |>
+  dplyr::summarise(
+    Patients = dplyr::n(),
+    Deaths = sum(`In-hospital_death` == 1),
+    Mortality_Rate = round(
+      mean(`In-hospital_death` == 1) * 100, 1
+    ),
+    .groups = "drop"
+  ) |>
+  dplyr::left_join(icu_reference, by = "ICUType") |>
+  dplyr::select(
+    ICUType, ICU_Name, Patients, Deaths, Mortality_Rate
+  )
+
+# Display the mortality summary table
+knitr::kable(
+  mortality_summary,
+  caption = "Preliminary Mortality Summary by ICU Type (Set-A)"
+)
+```
+
+
+In Set-A, mortality rates differed across the four ICU types. The Medical ICU had the highest mortality rate (18.6%), while the Cardiac Surgery Recovery Unit had the lowest (4.9%). The Coronary Care Unit and Surgical ICU had similar mortality rates of 14.0% and 14.5%, respectively. These differences may be important when evaluating how well mortality prediction models perform across ICU populations.
+
+
+```{r}
+# I am checking that each patient appears only once
+# and that all ICU types and mortality outcomes are valid.
+
+# Check for duplicate patient IDs
+sum(duplicated(icu_mortality$RecordID))
+
+# Check for missing ICU types
+sum(is.na(icu_mortality$ICUType))
+
+# Check the mortality outcome values
+table(icu_mortality$`In-hospital_death`)
+```
+
+### 1.4 Visualizing Mortality Rates by ICU Type (Set-A Only)
+
+```{r}
+# I am creating a bar chart to compare mortality rates
+# across the four ICU types in Set-A.
+
+ggplot2::ggplot(
+  mortality_summary,
+  ggplot2::aes(
+    x = ICU_Name,
+    y = Mortality_Rate,
+    fill = ICU_Name
+  )
+) +
+  ggplot2::geom_col(width = 0.65) +
+  ggplot2::geom_text(
+    ggplot2::aes(label = paste0(Mortality_Rate, "%")),
+    vjust = -0.5,
+    size = 4
+  ) +
+  ggplot2::labs(
+    title = "In-Hospital Mortality Rates by ICU Type (Set-A)",
+    x = "ICU Type",
+    y = "Mortality Rate (%)"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(
+      angle = 30,
+      hjust = 1
+    ),
+    legend.position = "none"
+  ) +
+  ggplot2::expand_limits(y = 22)
+```
+The bar chart shows that mortality rates vary across the four ICU types. The Medical ICU had the highest mortality rate at 18.6%, while the Cardiac Surgery Recovery Unit had the lowest at 4.9%. These differences suggest that mortality risk may vary across ICU populations, which could affect how well prediction models perform when applied to a different ICU type.
+
+
+## 2. Preparing the Patient-Level Modeling Dataset (Set-A Only)
+
+For the next part of the analysis, I will prepare a patient-level dataset using the clinical measurements collected during the first 48 hours of each ICU stay. I will use my previous Checkpoint 1 preprocessing code as a reference so that the data preparation process is consistent and reproducible.
+
+
+
+
+```{r}
+library(tidyverse)
+# Replace documented missing values (-1) with NA
+# so they are not treated as actual measurements
+
+set_a_long_clean <- set_a_long |>
+  mutate(
+    Value = if_else(Value == -1, NA_real_, Value)
+  )
+
+# Check that the missing-value codes were removed
+sum(set_a_long_clean$Value == -1, na.rm = TRUE)
+```
+
+
+### 2.1 Converting Measurement Times into Hours
+```{r}
+# I am converting the recorded measurement times into hours
+# so I can organize each patient's measurements in order.
+
+set_a_long_clean <- set_a_long_clean |>
+  tidyr::separate_wider_delim(
+    Time,
+    delim = ":",
+    names = c("hour", "minute", "second")
+  ) |>
+  mutate(
+    hour = as.numeric(hour),
+    minute = as.numeric(minute),
+    second = as.numeric(second),
+    time_hours = hour + minute / 60 + second / 3600
+  )
+
+# Check the range of measurement times
+range(set_a_long_clean$time_hours, na.rm = TRUE)
+```
+
+### 2.2 Creating Patient-Level Clinical Summaries
+```{r}
+# I am summarizing each patient's clinical measurements
+# across the 48-hour observation period.
+# These summaries will help me create one row per patient.
+
+patient_summaries <- set_a_long_clean |>
+  arrange(RecordID, Parameter, time_hours) |>
+  group_by(RecordID, Parameter) |>
+  summarise(
+    count = sum(!is.na(Value)),
+    first = dplyr::first(Value[!is.na(Value)], default = NA_real_),
+    last = dplyr::last(Value[!is.na(Value)], default = NA_real_),
+    min = if (all(is.na(Value))) NA_real_ else min(Value, na.rm = TRUE),
+    max = if (all(is.na(Value))) NA_real_ else max(Value, na.rm = TRUE),
+    mean = if (all(is.na(Value))) NA_real_ else mean(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Check the dimensions and first few rows
+dim(patient_summaries)
+head(patient_summaries)
+```
+
+### 2.3 Creating the Wide Patient-Level Dataset
+
+```{r}
+# I am converting the patient summaries into a wide dataset
+# so each patient has one row with their clinical measurements.
+
+set_a_wide <- patient_summaries |>
+  tidyr::pivot_wider(
+    id_cols = RecordID,
+    names_from = Parameter,
+    values_from = c(count, first, last, min, max, mean),
+    names_glue = "{Parameter}_{.value}"
+  )
+
+# Check the dimensions and number of unique patients
+dim(set_a_wide)
+n_distinct(set_a_wide$RecordID)
+```
+
+### 2.4 Adding ICU Type and Mortality Outcomes
+Now that I have created the patient-level dataset, I will add each patient's ICU type and mortality outcome using RecordID. This will allow us to use ICU type to separate the training and testing populations while keeping mortality as the outcome we want to predict.
+
+
+```{r}
+# I am making sure RecordID has the same data type
+# in both datasets before combining them.
+
+icu_mortality <- icu_mortality |>
+  mutate(RecordID = as.character(RecordID))
+
+# I am adding ICU type and mortality information
+# to the patient-level clinical dataset.
+
+set_a_final <- set_a_wide |>
+  dplyr::left_join(
+    icu_mortality,
+    by = "RecordID"
+  )
+```
+
+
+```{r}
+dim(set_a_final)
+dplyr::n_distinct(set_a_final$RecordID)
+sum(is.na(set_a_final$ICUType))
+sum(is.na(set_a_final$`In-hospital_death`))
+```
+
+
+### 2.5 Checking Variables Before Modeling
+```{r}
+# I am checking the variables in my final dataset
+# to identify any information that should not be used
+# as a predictor of in-hospital mortality.
+
+names(set_a_final)[
+  grepl(
+    "death|survival|stay|SAPS|SOFA|ICU",
+    names(set_a_final),
+    ignore.case = TRUE
+  )
+]
+```
+
+
+### 2.6 Identifying Variables for Mortality Prediction
+```{r}
+# I am identifying the clinical variables that can be used
+# to predict mortality without including ICU type or the outcome.
+
+excluded_variables <- c(
+  grep("^ICUType_", names(set_a_final), value = TRUE),
+  "ICUType",
+  "In-hospital_death"
+)
+
+predictor_names <- setdiff(
+  names(set_a_final),
+  c("RecordID", excluded_variables)
+)
+
+# Check how many predictors remain
+length(predictor_names)
+```
+
+
+### 2.7 Saving the Prepared Set-A Dataset
+```{r}
+# I am saving the prepared Set-A dataset so our group
+# can use it for the analysis without repeating the
+# data preparation steps.
+
+output_path <- path.expand(
+  "~/Desktop/BIOSTAT 707 Final Group Project/data"
+)
+
+dir.create(output_path, recursive = TRUE, showWarnings = FALSE)
+
+readr::write_csv(
+  set_a_final,
+  file.path(output_path, "set_a_prepared.csv")
+)
+
+# Check that the file was saved successfully
+file.exists(
+  file.path(output_path, "set_a_prepared.csv")
+)
+```
+
+
+## 3. Data Preparation for Set-
+```{r}
+# I am extracting the original Set-B patient files
+# so I can prepare them using the same process as Set-A.
+
+data_folder <- path.expand(
+  "~/Desktop/Statistical Methods BIOSTAT 707/predicting-mortality-of-icu-patients-the-physionet-computing-in-cardiology-challenge-2012-1.0-2.0"
+)
+
+unzip(
+  zipfile = file.path(data_folder, "set-b.zip"),
+  exdir = data_folder
+)
+
+# Check whether the Set-B folder was created
+list.files(data_folder, pattern = "set-b")
+```
+
+
+
+```{r}
+# I am checking that the Set-B patient files
+# were extracted successfully.
+
+patient_files_b <- list.files(
+  path = file.path(data_folder, "set-b"),
+  pattern = "\\.txt$",
+  full.names = TRUE
+)
+
+# Check the number of patient files
+length(patient_files_b)
+```
+
+
+### 3.2 Combining the Set-B Patient Files
+```{r}
+# I am combining all 4,000 Set-B patient files
+# into one dataset using the same approach as Set-A.
+
+set_b_long <- patient_files_b |>
+  purrr::map_dfr(
+    ~ readr::read_csv(.x, show_col_types = FALSE) |>
+      dplyr::mutate(
+        RecordID = tools::file_path_sans_ext(basename(.x))
+      )
+  ) |>
+  dplyr::filter(Parameter != "RecordID") |>
+  dplyr::select(RecordID, Time, Parameter, Value)
+
+# Check the number of patients and dataset dimensions
+dplyr::n_distinct(set_b_long$RecordID)
+dim(set_b_long)
+```
+
+
+### 3.3 Cleaning Missing Values in Set-B
+```{r}
+# I am replacing -1 values with NA because these
+# represent missing clinical measurements.
+
+set_b_long_clean <- set_b_long |>
+  dplyr::mutate(
+    Value = dplyr::if_else(Value == -1, NA_real_, Value)
+  )
+
+# Check that no -1 values remain
+sum(set_b_long_clean$Value == -1, na.rm = TRUE)
+```
+
+
+### 3.4 Converting Set-B Measurement Times into Hours
+```{r}
+# I am converting the Set-B measurement times into hours
+# so I can organize each patient's measurements chronologically.
+
+set_b_long_clean <- set_b_long_clean |>
+  tidyr::separate_wider_delim(
+    Time,
+    delim = ":",
+    names = c("hour", "minute", "second")
+  ) |>
+  dplyr::mutate(
+    hour = as.numeric(hour),
+    minute = as.numeric(minute),
+    second = as.numeric(second),
+    time_hours = hour + minute / 60 + second / 3600
+  )
+
+# Check the range of measurement times
+range(set_b_long_clean$time_hours, na.rm = TRUE)
+```
+
+
+### 3.5 Creating Set-B Patient-Level Clinical Summaries
+```{r}
+# I am summarizing each patient's clinical measurements
+# across the 48-hour observation period using the
+# same approach I used for Set-A.
+
+patient_summaries_b <- set_b_long_clean |>
+  dplyr::arrange(RecordID, Parameter, time_hours) |>
+  dplyr::group_by(RecordID, Parameter) |>
+  dplyr::summarise(
+    count = sum(!is.na(Value)),
+    first = dplyr::first(Value[!is.na(Value)], default = NA_real_),
+    last = dplyr::last(Value[!is.na(Value)], default = NA_real_),
+    min = if (all(is.na(Value))) NA_real_ else min(Value, na.rm = TRUE),
+    max = if (all(is.na(Value))) NA_real_ else max(Value, na.rm = TRUE),
+    mean = if (all(is.na(Value))) NA_real_ else mean(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Check the dimensions and first few rows
+dim(patient_summaries_b)
+head(patient_summaries_b)
+```
+
+
+### 3.6 Creating the Wide Set-B Dataset
+```{r}
+# I am converting the Set-B patient summaries into a wide
+# dataset so each patient has one row of clinical measurements.
+
+set_b_wide <- patient_summaries_b |>
+  tidyr::pivot_wider(
+    id_cols = RecordID,
+    names_from = Parameter,
+    values_from = c(count, first, last, min, max, mean),
+    names_glue = "{Parameter}_{.value}"
+  )
+
+# Check the dimensions and number of unique patients
+dim(set_b_wide)
+dplyr::n_distinct(set_b_wide$RecordID)
+```
+
+
+
+### 3.7 Checking Variable Consistency Between Set-A and Set-B
+```{r}
+# I am checking whether Set-A and Set-B have
+# the same clinical variables before modeling.
+
+# Variables in Set-A but not Set-B
+setdiff(names(set_a_wide), names(set_b_wide))
+
+# Variables in Set-B but not Set-A
+setdiff(names(set_b_wide), names(set_a_wide))
+
+# Check whether both datasets contain the same columns
+setequal(names(set_a_wide), names(set_b_wide))
+```
+
+
+
+### 3.8 Checking for Set-B Mortality Outcomes
+```{r}
+# I am checking whether the original data folder
+# contains mortality outcomes for Set-B.
+
+list.files(
+  path = data_folder,
+  pattern = "outcome|output",
+  ignore.case = TRUE
+)
+```
+
+
+### 3.9 Saving the Prepared Set-B Dataset
+```{r}
+# I am saving the prepared Set-B clinical data
+# so I can use it for validation after developing
+# the prediction models using Set-A.
+
+output_path <- path.expand(
+  "~/Desktop/BIOSTAT 707 Final Group Project/data"
+)
+
+readr::write_csv(
+  set_b_wide,
+  file.path(output_path, "set_b_prepared.csv")
+)
+
+# Check that the file was saved successfully
+file.exists(
+  file.path(output_path, "set_b_prepared.csv")
+)
+```
+
+
+
+
+
+
+
+
+
