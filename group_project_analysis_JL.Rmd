@@ -2,18 +2,23 @@
 title: "Transport Across ICU Types: Analysis"
 output: html_document
 ---
-Set-a_wide is hardcoded due to some bugs I couldn't fix
+
 
 ```{r setup, message=FALSE}
 suppressPackageStartupMessages({
   library(dplyr); library(tidyr); library(readr); library(ggplot2)
-  library(glmnet); library(ranger)
+  library(glmnet); library(ranger); library(here)
 })
-set_a_wide <- read_csv("C:/Users/jaree/OneDrive/Desktop/Stat Methods L&D/FinalStatMethods/set-a_wide.csv",
+
+here::i_am("group_project_analysis_JL.Rmd")
+out_dir  <- here::here("output")
+dir.create(out_dir, showWarnings = FALSE)
+wide_path <- file.path(out_dir, "set-a_wide.csv")
+stopifnot("Run group_project_prep_JL.Rmd first" = file.exists(wide_path))
+
+set_a_wide <- read_csv(wide_path,
                        col_types = cols(.default = col_double()),
                        name_repair = "minimal")
-set_a_wide <- set_a_wide |>
-  select(-any_of(c("SAPS-I", "SOFA", "Length_of_stay", "Survival")))
 
 set.seed(707)
 
@@ -213,6 +218,8 @@ This captures test-sample variability only, not variability from retraining.
 
 ```{r bootstrap}
 q <- function(x) unname(quantile(x, c(.025, .975), na.rm = TRUE))
+
+set.seed(707)
 
 boot_idx <- lapply(names(units), function(nm) {
   n <- sum(dat$ICUType == units[[nm]])
