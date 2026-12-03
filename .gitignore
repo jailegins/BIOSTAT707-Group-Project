@@ -1,0 +1,8 @@
+output/set-a_long.csv
+.Rproj.user/
+.Rhistory
+.RData
+.RDataTmp
+*.html
+
+data/

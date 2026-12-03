@@ -1,0 +1,168 @@
+---
+title: "Transport Across ICU Types: Data Preparation"
+output: html_document
+---
+
+```{r setup, message=FALSE}
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(ggplot2)
+  library(glmnet); library(ranger); library(gtsummary)
+})
+here::i_am("group_project_prep_JL.Rmd")   # must match this file's actual name
+data_dir <- here::here("data")
+out_dir  <- here::here("output")
+dir.create(out_dir, showWarnings = FALSE)
+expected_n <- 4000
+set.seed(707)
+```
+
+## 1. Check the data is where we expect
+
+```{r check-data}
+stopifnot(dir.exists(file.path(data_dir, "set-a")))
+stopifnot(file.exists(file.path(data_dir, "Outcomes-a.txt")))
+
+txt_files <- list.files(file.path(data_dir, "set-a"), pattern = "\\.txt$", full.names = TRUE)
+stopifnot(length(txt_files) == expected_n)
+```
+
+## 2. Load every patient file into one long table
+
+```{r load}
+read_one <- function(fp) {
+  rec_id <- sub("\\.txt$", "", basename(fp))
+  df <- read_csv(
+    fp,
+    col_types = cols(Time = col_character(), Parameter = col_character(), Value = col_double())
+  )
+  df <- df[df$Parameter != "RecordID", ]
+  df$RecordID <- rec_id
+  df[, c("RecordID", "Time", "Parameter", "Value")]
+}
+
+set_a_long  <- do.call(rbind, lapply(txt_files, read_one))
+outcomes_df <- read_csv(file.path(data_dir, "Outcomes-a.txt"), col_types = cols())
+
+stopifnot(n_distinct(set_a_long$RecordID) == expected_n)
+```
+
+## 3. Clean values
+
+Check which parameters contain `-1` before recoding. If a time-series parameter
+shows up with a plausible count, handle it separately.
+
+```{r check-minus-one}
+set_a_long |> filter(Value == -1) |> count(Parameter, sort = TRUE)
+```
+
+Convert `-1` to missing, fix Height units (meters to centimeters), and turn the
+`HH:MM` time stamp into minutes so that "first" and "last" are sorted by time.
+
+```{r clean}
+set_a_long <- set_a_long |>
+  mutate(
+    Value = if_else(Value == -1, NA_real_, Value),
+    Value = case_when(
+      Parameter == "Height" & !is.na(Value) & Value < 3   ~ Value * 100,
+      Parameter == "Height" & !is.na(Value) & Value > 250 ~ NA_real_,
+      TRUE ~ Value),
+    minutes = as.numeric(sub(":.*", "", Time)) * 60 + as.numeric(sub(".*:", "", Time))
+  )
+```
+
+## 4. Static variables and the outcome
+
+Only `In-hospital_death` is kept from the outcomes file. SAPS-I, SOFA,
+Length_of_stay and Survival are dropped to avoid leakage.
+
+```{r build-static}
+static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+
+static_df <- set_a_long |>
+  filter(Parameter %in% static_vars) |>
+  arrange(RecordID, Parameter, minutes) |>
+  distinct(RecordID, Parameter, .keep_all = TRUE) |>
+  select(RecordID, Parameter, Value) |>
+  pivot_wider(names_from = Parameter, values_from = Value)
+
+outcomes_df <- outcomes_df |>
+  mutate(RecordID = as.character(RecordID)) |>
+  select(RecordID, `In-hospital_death`)
+```
+
+## 5. Time-series summaries, then one row per patient
+
+NA rows are dropped before summarizing, so a patient with no valid values for a
+parameter has no summary row. After pivoting those cells are `NA`, and the
+`_count` columns are filled with 0 ("never measured").
+
+```{r build-wide}
+ts_summary <- set_a_long |>
+  filter(!Parameter %in% static_vars, !is.na(Value)) |>
+  arrange(RecordID, Parameter, minutes) |>
+  group_by(RecordID, Parameter) |>
+  summarise(count = n(), first = first(Value), last = last(Value),
+            min = min(Value), max = max(Value), mean = mean(Value),
+            .groups = "drop")
+
+ts_wide <- ts_summary |>
+  pivot_wider(
+    id_cols = RecordID,
+    names_from = Parameter,
+    values_from = c(count, first, last, min, max, mean),
+    names_glue = "{Parameter}_{.value}"
+  )
+
+set_a_wide <- static_df |>
+  left_join(ts_wide, by = "RecordID") |>
+  left_join(outcomes_df, by = "RecordID") |>
+  mutate(across(ends_with("_count"), ~ replace_na(.x, 0)))
+
+stopifnot(nrow(set_a_wide) == expected_n, !anyNA(set_a_wide$`In-hospital_death`))
+write_csv(set_a_wide, file.path(out_dir, "set-a_wide.csv"))
+```
+
+## 6. Analysis table (Step 1)
+
+Static columns are plain names (`Age`, `Gender`, `Height`, `Weight`), so the
+predictor list only needs to exclude the ID, ICU type and the outcome.
+CCU (ICUType 1) is the reference level for the full model's unit indicators.
+
+```{r analysis-table}
+dat <- set_a_wide |>
+  mutate(
+    y       = as.numeric(`In-hospital_death`),
+    ICUType = as.integer(ICUType),
+    ICU_2   = as.numeric(ICUType == 2),
+    ICU_3   = as.numeric(ICUType == 3),
+    ICU_4   = as.numeric(ICUType == 4)
+  )
+
+predictor_names <- setdiff(names(set_a_wide), c("RecordID", "ICUType", "In-hospital_death"))
+is_const <- sapply(dat[predictor_names], function(x) n_distinct(x, na.rm = TRUE) <= 1)
+predictor_names <- predictor_names[!is_const]          # outcome blind, no leakage
+full_predictors <- c(predictor_names, "ICU_2", "ICU_3", "ICU_4")
+
+length(predictor_names)
+names(dat)[grepl("SAPS|SOFA|Length|Survival", names(dat))]   # should be empty
+```
+
+## 7. Patient characteristics by ICU type (for hypothesis H3)
+
+Check these column names against your data.
+
+```{r table1}
+dat |>
+  mutate(Unit = factor(ICUType, 1:4, c("CCU", "CSRU", "MICU", "SICU"))) |>
+  select(Unit, Age, Gender, GCS_min, HR_mean, BUN_max, y) |>
+  tbl_summary(by = Unit)
+```
+
+## 8. Deaths per unit (check small-unit limits)
+
+```{r unit-counts}
+dat |>
+  mutate(Unit = factor(ICUType, 1:4, c("CCU", "CSRU", "MICU", "SICU"))) |>
+  group_by(Unit) |>
+  summarise(Patients = n(), Deaths = sum(y), Mortality = mean(y))
+```

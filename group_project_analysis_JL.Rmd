@@ -1,0 +1,435 @@
+---
+title: "Transport Across ICU Types: Analysis"
+output: html_document
+---
+Set-a_wide is hardcoded due to some bugs I couldn't fix
+
+```{r setup, message=FALSE}
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(ggplot2)
+  library(glmnet); library(ranger)
+})
+set_a_wide <- read_csv("C:/Users/jaree/OneDrive/Desktop/Stat Methods L&D/FinalStatMethods/set-a_wide.csv",
+                       col_types = cols(.default = col_double()),
+                       name_repair = "minimal")
+set_a_wide <- set_a_wide |>
+  select(-any_of(c("SAPS-I", "SOFA", "Length_of_stay", "Survival")))
+
+set.seed(707)
+
+engines <- c("glmnet", "ranger")   # run c("glmnet") alone first to debug
+K <- 5                             # folds for the reference model and recalibration
+B <- 1000                          # bootstrap resamples
+min_gap <- 0.002                   # smallest Brier gap for which we report a "recovered share"
+units <- c(CCU = 1, CSRU = 2, MICU = 3, SICU = 4)
+```
+
+
+```{r}
+set_a_wide <- set_a_wide |>
+  mutate(
+    Age    = if_else(Age    < 0, NA_real_, Age),
+    Gender = if_else(Gender < 0, NA_real_, Gender),
+    Weight = if_else(Weight < 0, NA_real_, Weight),
+    Height = if_else(Height < 0, NA_real_, Height),
+    Height = case_when(
+      !is.na(Height) & Height < 3   ~ Height * 100,   # meters to centimeters
+      !is.na(Height) & Height > 250 ~ NA_real_,       # implausible
+      TRUE ~ Height),
+    # implausible body temperatures (below 25 C) set to missing
+    across(c(Temp_first, Temp_last, Temp_min, Temp_mean), ~ if_else(.x < 25, NA_real_, .x)))
+
+neg <- sapply(set_a_wide, function(x) sum(x < 0, na.rm = TRUE))
+neg[neg > 0]          # should now print nothing
+```
+Missing values coded as -1 were set to missing, height recorded in meters was converted to centimeters, and implausible temperatures (below 25 °C) were set to missing.
+
+
+
+## 1. Load the analysis table
+
+```{r load}
+
+dat <- set_a_wide |>
+  mutate(y = as.numeric(`In-hospital_death`),
+         ICUType = as.integer(ICUType),
+         ICU_2 = as.numeric(ICUType == 2),
+         ICU_3 = as.numeric(ICUType == 3),
+         ICU_4 = as.numeric(ICUType == 4))
+
+predictor_names <- setdiff(names(set_a_wide),
+                           c("RecordID", "ICUType", "In-hospital_death"))
+is_const <- sapply(dat[predictor_names], function(x) n_distinct(x, na.rm = TRUE) <= 1)
+predictor_names <- predictor_names[!is_const]
+full_predictors <- c(predictor_names, "ICU_2", "ICU_3", "ICU_4")
+
+stopifnot(nrow(dat) == 4000, !anyNA(dat$y), !anyNA(dat$ICUType))
+stopifnot(!any(grepl("SAPS|SOFA|Length|Survival", names(dat))))   # no leakage columns
+length(predictor_names)
+```
+
+## 2. Preprocessing and model functions
+
+Median imputation and scaling are learned from the training rows only, then
+applied to the test rows.
+
+CCU is reference category. CCU is the baseline category by coding order. Because the unit indicators are unpenalized, the choice of baseline doesn't change the predictions.
+
+What:
+
+Write one function, fit_predict, that trains a model on a training set and predicts a test set. Two model types: LASSO (glmnet) and a random forest (ranger).
+
+Why:
+
+One function used everywhere means every model is treated identically.
+Imputing and scaling using only the training rows stops information leaking from the test unit. In the held-out design, the test unit must stay truly unseen.
+
+```{r functions}
+fit_prep <- function(x) {
+  med <- sapply(x, median, na.rm = TRUE); med[is.na(med)] <- 0
+  x_imp <- x
+  for (j in seq_along(x)) x_imp[[j]][is.na(x_imp[[j]])] <- med[j]
+  list(med = med, mu = sapply(x_imp, mean), sd = pmax(sapply(x_imp, sd), 1e-8))
+}
+
+apply_prep <- function(x, p, scale = TRUE) {
+  for (j in seq_along(x)) {
+    x[[j]][is.na(x[[j]])] <- p$med[j]
+    if (scale) x[[j]] <- (x[[j]] - p$mu[j]) / p$sd[j]
+  }
+  x
+}
+
+fit_predict <- function(train, test, predictors, model, unpenalized = character()) {
+  p <- fit_prep(train[predictors])
+  if (model == "glmnet") {
+    xtr <- as.matrix(apply_prep(train[predictors], p))
+    xte <- as.matrix(apply_prep(test[predictors],  p))
+    pf  <- as.numeric(!(colnames(xtr) %in% unpenalized))
+    set.seed(707)
+    fit <- cv.glmnet(xtr, train$y, family = "binomial", alpha = 1,
+                     type.measure = "deviance", penalty.factor = pf)
+    as.numeric(predict(fit, xte, s = "lambda.min", type = "response"))
+  } else {
+    xtr <- apply_prep(train[predictors], p, scale = FALSE)
+    xte <- apply_prep(test[predictors],  p, scale = FALSE)
+    xtr$.y <- factor(train$y, levels = c(0, 1))
+    fit <- ranger(dependent.variable.name = ".y", data = xtr, probability = TRUE,
+                  num.trees = 500, min.node.size = 10, seed = 707)
+    predict(fit, data = xte)$predictions[, "1"]
+  }
+}
+
+make_strat_folds <- function(y, k) {
+  f <- integer(length(y))
+  for (lev in unique(y)) {
+    i <- which(y == lev)
+    f[i] <- sample(rep(1:k, length.out = length(i)))
+  }
+  f
+}
+```
+
+## 3. Fit transfer and reference models
+
+Folds are drawn once and shared by both model types. Results are cached so
+knitting again does not refit; delete `output/predictions.rds` to refit.
+
+```{r fit-models}
+pred_file <- file.path(out_dir, "predictions.rds")
+
+if (file.exists(pred_file)) {
+  pred_all <- readRDS(pred_file)
+} else {
+  fold_list <- lapply(units, function(u) make_strat_folds(dat$y[dat$ICUType == u], K))
+  pred <- list()
+
+  for (m in engines) {
+    for (nm in names(units)) {
+      u     <- units[[nm]]
+      d_u   <- dat[dat$ICUType == u, ]
+      d_oth <- dat[dat$ICUType != u, ]
+
+      # Transfer model: train on the other three units, no ICU type
+      pred[[paste(m, nm, "transfer")]] <- data.frame(
+        RecordID = d_u$RecordID, unit = nm, engine = m, setup = "transfer",
+        y = d_u$y, p = fit_predict(d_oth, d_u, predictor_names, m))
+
+      # Reference model: other units plus this unit's other folds, ICU type included
+      fold  <- fold_list[[nm]]
+      p_ref <- numeric(nrow(d_u))
+      for (k in 1:K) {
+        p_ref[fold == k] <- fit_predict(
+          rbind(d_oth, d_u[fold != k, ]), d_u[fold == k, ],
+          full_predictors, m, unpenalized = c("ICU_2", "ICU_3", "ICU_4"))
+      }
+      pred[[paste(m, nm, "full")]] <- data.frame(
+        RecordID = d_u$RecordID, unit = nm, engine = m, setup = "full",
+        y = d_u$y, p = p_ref)
+      message("done: ", m, " ", nm)
+    }
+  }
+  pred_all <- bind_rows(pred)
+  saveRDS(pred_all, pred_file)
+}
+
+pred_all <- pred_all |>
+  mutate(unit = factor(unit, names(units)))
+count(pred_all, engine, setup, unit)
+```
+
+## 4. Metrics
+
+```{r metrics}
+auc_fast <- function(y, p) {            # Mann-Whitney form of AUROC
+  r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+clip_logit <- function(p) qlogis(pmin(pmax(p, 1e-6), 1 - 1e-6))
+
+calib <- function(y, p) {
+  lp <- clip_logit(p)
+  suppressWarnings(c(
+    intercept = unname(coef(glm(y ~ offset(lp), family = binomial))[1]),  # ideal 0
+    slope     = unname(coef(glm(y ~ lp,         family = binomial))[2])   # ideal 1
+  ))
+}
+
+brier <- function(y, p) mean((y - p)^2)
+
+# Check the fast AUROC against pROC once, if pROC is installed
+if (requireNamespace("pROC", quietly = TRUE)) {
+  d <- filter(pred_all, engine == engines[1], setup == "transfer", unit == "CCU")
+  stopifnot(abs(auc_fast(d$y, d$p) -
+                as.numeric(pROC::auc(d$y, d$p, levels = c(0, 1), direction = "<"))) < 1e-8)
+}
+```
+
+## 5. Bootstrap: AUROC drop with a paired interval
+
+The same resampled patients are used for both models, and for both model types.
+This captures test-sample variability only, not variability from retraining.
+
+```{r bootstrap}
+q <- function(x) unname(quantile(x, c(.025, .975), na.rm = TRUE))
+
+boot_idx <- lapply(names(units), function(nm) {
+  n <- sum(dat$ICUType == units[[nm]])
+  matrix(sample.int(n, n * B, replace = TRUE), nrow = n, ncol = B)
+})
+names(boot_idx) <- names(units)
+
+boot_one <- function(m, nm) {
+  pt <- filter(pred_all, engine == m, setup == "transfer", unit == nm)
+  pf <- filter(pred_all, engine == m, setup == "full",     unit == nm)
+  stopifnot(identical(pt$RecordID, pf$RecordID))
+  idx <- boot_idx[[nm]]
+  bt <- bf <- bs <- bi <- numeric(B)
+  for (b in 1:B) {
+    i <- idx[, b]
+    bt[b] <- auc_fast(pt$y[i], pt$p[i])
+    bf[b] <- auc_fast(pf$y[i], pf$p[i])
+    cb <- calib(pt$y[i], pt$p[i]); bi[b] <- cb[["intercept"]]; bs[b] <- cb[["slope"]]
+  }
+  d <- bf - bt
+  data.frame(engine = m, unit = nm,
+             auc_transfer = auc_fast(pt$y, pt$p), auc_t_lo = q(bt)[1], auc_t_hi = q(bt)[2],
+             auc_full     = auc_fast(pf$y, pf$p), auc_f_lo = q(bf)[1], auc_f_hi = q(bf)[2],
+             drop = auc_fast(pf$y, pf$p) - auc_fast(pt$y, pt$p),
+             drop_lo = q(d)[1], drop_hi = q(d)[2],
+             slope_lo = q(bs)[1], slope_hi = q(bs)[2],
+             int_lo = q(bi)[1], int_hi = q(bi)[2])
+}
+
+boot_tab <- bind_rows(lapply(engines, function(m)
+  bind_rows(lapply(names(units), function(nm) boot_one(m, nm)))))
+boot_tab |> select(engine, unit, auc_transfer, auc_full, drop, drop_lo, drop_hi) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+## 6. Calibration metrics
+
+```{r calibration}
+cal_tab <- pred_all |>
+  group_by(engine, setup, unit) |>
+  summarise(auc = auc_fast(y, p),
+            cal_intercept = calib(y, p)[["intercept"]],
+            cal_slope     = calib(y, p)[["slope"]],
+            brier         = brier(y, p),
+            mean_pred     = mean(p), observed = mean(y),
+            .groups = "drop")
+cal_tab |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+## 7. Recalibration (cross-fitted)
+
+The correction is fitted on K-1 folds of the held-out unit and applied to the
+remaining fold, so no patient is corrected by a fit that used them.
+
+```{r recalibration}
+recalibrate <- function(d, folds, type) {
+  cal <- data.frame(y = d$y, lp = clip_logit(d$p))
+  p_new <- numeric(nrow(d))
+  for (k in sort(unique(folds))) {
+    fm <- if (type == "slope_intercept") y ~ lp else y ~ 1 + offset(lp)
+    fit <- suppressWarnings(glm(fm, data = cal[folds != k, ], family = binomial))
+    p_new[folds == k] <- predict(fit, newdata = cal[folds == k, ], type = "response")
+  }
+  p_new
+}
+
+recal_list <- list()
+for (m in engines) for (nm in names(units)) {
+  d <- filter(pred_all, engine == m, setup == "transfer", unit == nm)
+  set.seed(707)
+  folds <- make_strat_folds(d$y, K)
+  for (type in c("intercept", "slope_intercept")) {
+    recal_list[[paste(m, nm, type)]] <- d |>
+      mutate(setup = paste0("recal_", type), p = recalibrate(d, folds, type))
+  }
+}
+recal_all <- bind_rows(recal_list)
+
+recal_tab <- recal_all |>
+  group_by(engine, setup, unit) |>
+  summarise(auc = auc_fast(y, p),
+            cal_intercept = calib(y, p)[["intercept"]],
+            cal_slope     = calib(y, p)[["slope"]],
+            brier         = brier(y, p), .groups = "drop")
+recal_tab |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+AUROC can move slightly after cross-fitting because each fold gets slightly
+different coefficients. Treat changes of about 0.01 or less as an artifact.
+
+## 8. Decomposition table
+
+```{r decomposition}
+all_tab <- bind_rows(cal_tab |> select(engine, setup, unit, auc, cal_intercept, cal_slope, brier),
+                     recal_tab)
+
+wide <- all_tab |>
+  pivot_wider(id_cols = c(engine, unit), names_from = setup,
+              values_from = c(auc, cal_intercept, cal_slope, brier))
+
+decomp <- wide |>
+  transmute(
+    engine, unit,
+    auc_full = auc_full, auc_transfer = auc_transfer,
+    discrimination_gap = auc_full - auc_transfer,     # recalibration cannot fix this
+    auc_after_recal    = auc_recal_slope_intercept,
+    brier_full = brier_full, brier_transfer = brier_transfer,
+    brier_recal_int = brier_recal_intercept,
+    brier_recal_si  = brier_recal_slope_intercept,
+    calibration_gap = brier_transfer - brier_full,    # Brier gap to the reference
+    share_int = ifelse(calibration_gap > min_gap,
+                       (brier_transfer - brier_recal_int) / calibration_gap, NA_real_),
+    share_si  = ifelse(calibration_gap > min_gap,
+                       (brier_transfer - brier_recal_si) / calibration_gap, NA_real_),
+    cal_int_transfer = cal_intercept_transfer, cal_slope_transfer = cal_slope_transfer,
+    cal_slope_full = cal_slope_full) |>
+  left_join(select(boot_tab, engine, unit, drop_lo, drop_hi), by = c("engine", "unit"))
+
+write_csv(decomp, file.path(out_dir, "decomposition_table.csv"))
+decomp |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+`share_int` and `share_si` are the share of the Brier gap closed by the
+intercept-only and intercept-and-slope corrections. They are `NA` when the gap
+to the reference is below `min_gap`, because the ratio is unstable there.
+
+## 9. Figures
+
+```{r fig-auc, fig.width=8, fig.height=4}
+auc_plot <- bind_rows(
+  transmute(boot_tab, engine, unit, model = "Held-out (transfer)",
+            auc = auc_transfer, lo = auc_t_lo, hi = auc_t_hi),
+  transmute(boot_tab, engine, unit, model = "Reference (all four units)",
+            auc = auc_full, lo = auc_f_lo, hi = auc_f_hi)) |>
+  mutate(unit = factor(unit, names(units)))
+
+p_auc <- ggplot(auc_plot, aes(unit, auc, color = model)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.5)) +
+  facet_wrap(~ engine) +
+  scale_color_manual(values = c("#E4572E", "#2A9D8F")) +
+  labs(x = "Held-out ICU type", y = "AUROC", color = NULL,
+       title = "Discrimination: held-out model vs reference",
+       subtitle = "Points are AUROC, bars are 95% bootstrap intervals") +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+p_auc
+ggsave(file.path(out_dir, "fig_auroc.png"), p_auc, width = 8, height = 4, dpi = 300)
+```
+
+```{r fig-drop, fig.width=7, fig.height=4}
+p_drop <- ggplot(boot_tab, aes(unit, drop, color = engine)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(ymin = drop_lo, ymax = drop_hi),
+                  position = position_dodge(width = 0.4)) +
+  labs(x = "Held-out ICU type", y = "AUROC drop (reference minus held-out)",
+       color = "Model", title = "AUROC drop with 95% bootstrap interval") +
+  theme_minimal(base_size = 12)
+p_drop
+ggsave(file.path(out_dir, "fig_auroc_drop.png"), p_drop, width = 7, height = 4, dpi = 300)
+```
+
+```{r fig-calibration, fig.width=9, fig.height=5}
+cal_bins <- bind_rows(
+  pred_all |> filter(setup == "transfer") |> mutate(version = "Held-out"),
+  recal_all |> filter(setup == "recal_slope_intercept") |>
+    mutate(version = "Recalibrated")) |>
+  group_by(engine, unit, version) |>
+  mutate(bin = ntile(p, 5)) |>              # 5 bins, since some units have few deaths
+  group_by(engine, unit, version, bin) |>
+  summarise(pred = mean(p), obs = mean(y), .groups = "drop")
+
+p_cal <- ggplot(cal_bins, aes(pred, obs, color = version)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_line() + geom_point(size = 2) +
+  facet_grid(engine ~ unit) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  scale_color_manual(values = c("#E4572E", "#2A9D8F")) +
+  labs(x = "Predicted risk", y = "Observed death rate", color = NULL,
+       title = "Calibration before and after recalibration") +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+p_cal
+ggsave(file.path(out_dir, "fig_calibration.png"), p_cal, width = 9, height = 5, dpi = 300)
+```
+
+```{r fig-slope, fig.width=7, fig.height=4}
+p_slope <- cal_tab |>
+  filter(setup == "transfer") |>
+  left_join(select(boot_tab, engine, unit, slope_lo, slope_hi), by = c("engine", "unit")) |>
+  ggplot(aes(unit, cal_slope, color = engine)) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(ymin = slope_lo, ymax = slope_hi),
+                  position = position_dodge(width = 0.4)) +
+  labs(x = "Held-out ICU type", y = "Calibration slope (ideal = 1)", color = "Model",
+       title = "Calibration slope of held-out models") +
+  theme_minimal(base_size = 12)
+p_slope
+ggsave(file.path(out_dir, "fig_cal_slope.png"), p_slope, width = 7, height = 4, dpi = 300)
+```
+
+```{r fig-brier, fig.width=8, fig.height=4}
+p_brier <- all_tab |>
+  mutate(version = recode(setup, full = "Reference", transfer = "Held-out",
+                          recal_intercept = "Recal: intercept",
+                          recal_slope_intercept = "Recal: intercept + slope"),
+         version = factor(version, c("Held-out", "Recal: intercept",
+                                     "Recal: intercept + slope", "Reference"))) |>
+  ggplot(aes(unit, brier, fill = version)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  facet_wrap(~ engine) +
+  scale_fill_manual(values = c("#E4572E", "#F4A261", "#E9C46A", "#2A9D8F")) +
+  labs(x = "Held-out ICU type", y = "Brier score (lower is better)", fill = NULL,
+       title = "Brier score before and after recalibration") +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+p_brier
+ggsave(file.path(out_dir, "fig_brier.png"), p_brier, width = 8, height = 4, dpi = 300)
+```
+
+
+```{r session}
+sessionInfo()
+```
